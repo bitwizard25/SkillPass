@@ -1,0 +1,840 @@
+openapi: 3.0.3
+info:
+  title: SkillPass API
+  version: 1.0.0
+  description: |
+    HTTP contract for the running services. Ports match docker-compose:
+    workflow 4001, issuance 4002, verification 4003, notification 4004, mock providers 4010.
+
+    Authenticated workflow routes expect `Authorization: Bearer <jwt>` from `POST /api/v1/auth/login`.
+    Partner routes expect `X-API-Key`. Public verify has no auth.
+    Internal routes have no auth and must not be exposed on the public internet.
+
+    Error body for domain failures:
+
+    ```json
+    { "error": "FORBIDDEN", "message": "...", "details": {}, "correlationId": "uuid" }
+    ```
+
+    `error` is one of `VALIDATION_ERROR` (400), `FORBIDDEN` (403), `NOT_FOUND` (404),
+    `CONFLICT` (409), `DOMAIN_ERROR` (400), `RATE_LIMITED` (429), `INTERNAL_ERROR` (500).
+    Upload validation returns HTTP 422 with `{ "errors": [{ "row", "field", "message" }] }`.
+servers:
+  - url: http://localhost:4001
+    description: workflow
+  - url: http://localhost:4002
+    description: issuance
+  - url: http://localhost:4003
+    description: verification
+  - url: http://localhost:4004
+    description: notification
+  - url: http://localhost:4010
+    description: mock providers
+
+tags:
+  - name: workflow
+  - name: issuance
+  - name: verification
+  - name: notification
+  - name: mock
+
+paths:
+  /health:
+    get:
+      tags: [workflow, issuance, verification, notification, mock]
+      summary: Process health
+      description: |
+        Each service exposes `GET /health` on its own port.
+        Workflow, verification, notification, and mock return `{ "ok": true, "service": "<name>" }`.
+        Issuance returns `{ "status": "ok", "service": "issuance" }`.
+      responses:
+        "200":
+          description: Process is up
+          content:
+            application/json:
+              example:
+                ok: true
+                service: workflow
+
+  /api/v1/auth/login:
+    post:
+      tags: [workflow]
+      servers: [{ url: http://localhost:4001 }]
+      summary: Log in
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              email: state@skillpass.local
+              password: password123
+      responses:
+        "200":
+          description: JWT and user
+          content:
+            application/json:
+              example:
+                token: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.example
+                user:
+                  sub: 11111111-1111-4111-8111-111111111111
+                  email: state@skillpass.local
+                  role: STATE_OFFICER
+                  districtId: null
+                  centreId: null
+                  name: State Officer
+        "403":
+          description: Invalid credentials
+
+  /api/v1/courses/{courseId}/rules:
+    post:
+      tags: [workflow]
+      servers: [{ url: http://localhost:4001 }]
+      summary: Create the next course rule version
+      description: State officer or quality reviewer. Version becomes previous + 1. Existing batches keep the version pinned at upload.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: "#/components/parameters/CourseId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              minAttendancePct: 75
+              minMarksPct: 50
+              requiresPractical: true
+              minPracticalMarks: 40
+      responses:
+        "201":
+          description: New rule version
+          content:
+            application/json:
+              example:
+                id: 22222222-2222-4222-8222-222222222222
+                courseId: 33333333-3333-4333-8333-333333333333
+                version: 2
+                rulesJsonb:
+                  minAttendancePct: 75
+                  minMarksPct: 50
+                  requiresPractical: true
+                  minPracticalMarks: 40
+        "403":
+          description: Wrong role
+
+  /api/v1/batches:
+    post:
+      tags: [workflow]
+      servers: [{ url: http://localhost:4001 }]
+      summary: Create a draft batch
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              courseId: 33333333-3333-4333-8333-333333333333
+      responses:
+        "201":
+          description: Draft batch
+        "403":
+          description: Only a training centre can create a batch
+
+  /api/v1/batches/{batchId}/candidates/upload:
+    post:
+      tags: [workflow]
+      servers: [{ url: http://localhost:4001 }]
+      summary: Upload CSV or XLSX candidates
+      description: |
+        Columns: `name`, `phone` (10 digits), `attendance_pct`, `marks_pct`, `practical_marks`.
+        Any row error returns 422 and writes zero candidates. A valid file pins the latest rule version.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: "#/components/parameters/BatchId"
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+      responses:
+        "200":
+          description: Candidates saved and evaluated
+          content:
+            application/json:
+              example:
+                candidateCount: 1
+                batch:
+                  id: 44444444-4444-4444-8444-444444444444
+                  status: DRAFT
+                  version: 1
+                  ruleVersionId: 22222222-2222-4222-8222-222222222222
+        "422":
+          description: Row errors, nothing committed
+          content:
+            application/json:
+              example:
+                errors:
+                  - row: 2
+                    field: phone
+                    message: phone must be 10 digits
+                  - row: 3
+                    field: name
+                    message: name is required
+
+  /api/v1/batches/{batchId}/submit:
+    post:
+      tags: [workflow]
+      servers: [{ url: http://localhost:4001 }]
+      summary: Submit a draft batch to district review
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: "#/components/parameters/BatchId"
+      responses:
+        "200":
+          description: Batch is in DISTRICT_REVIEW
+        "403":
+          description: Not your batch, or not a training centre
+
+  /api/v1/batches/{batchId}/decisions:
+    post:
+      tags: [workflow]
+      servers: [{ url: http://localhost:4001 }]
+      summary: Record an approval, rejection, or return
+      description: |
+        District review requires a district officer (quorum 2). Quality review requires a quality reviewer.
+        State review requires a state officer. The wrong stage, another centre's batch, or an expired
+        `actAsDelegatorId` returns 403 and writes nothing.
+        The response includes `ruleVersionId`, the actor, and `approval.createdAt`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: "#/components/parameters/BatchId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              decision: approve
+              reason: records checked
+              actAsDelegatorId: 55555555-5555-4555-8555-555555555555
+      responses:
+        "200":
+          description: Decision stored. `transitioned` is true for the single request that moved the stage.
+          content:
+            application/json:
+              example:
+                transitioned: true
+                ruleVersionId: 22222222-2222-4222-8222-222222222222
+                batch:
+                  status: STATE_REVIEW
+                  ruleVersionId: 22222222-2222-4222-8222-222222222222
+                approval:
+                  actorId: 55555555-5555-4555-8555-555555555555
+                  decision: approve
+                  createdAt: "2026-11-28T08:00:00.000Z"
+        "400":
+          description: Batch has no pinned rule version
+        "403":
+          description: Wrong stage, wrong person, or expired delegation
+        "409":
+          description: Version conflict when `expectedVersion` does not match
+
+  /api/v1/batches/{batchId}/candidates/{candidateId}/override:
+    post:
+      tags: [workflow]
+      servers: [{ url: http://localhost:4001 }]
+      summary: State officer override of a candidate's qualification
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: "#/components/parameters/BatchId"
+        - name: candidateId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              qualifies: true
+              overrideReason: state board exception
+      responses:
+        "200":
+          description: Override recorded
+        "403":
+          description: Not a state officer
+
+  /api/v1/delegations:
+    post:
+      tags: [workflow]
+      servers: [{ url: http://localhost:4001 }]
+      summary: Hand work to another officer for a time window
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              delegateId: 66666666-6666-4666-8666-666666666666
+              districtId: district-1
+              startsAt: "2026-11-28T00:00:00.000Z"
+              expiresAt: "2026-11-29T00:00:00.000Z"
+      responses:
+        "201":
+          description: Delegation stored
+        "403":
+          description: Caller cannot delegate
+
+  /api/v1/certificates/{certNo}/cancel:
+    post:
+      tags: [workflow]
+      servers: [{ url: http://localhost:4001 }]
+      summary: Ask issuance to cancel a certificate
+      description: State officer. Writes `certificate.cancel_requested` in the same transaction.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: "#/components/parameters/CertNo"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              reason: issued in error
+      responses:
+        "201":
+          description: Cancellation requested
+        "403":
+          description: Not a state officer
+
+  /api/v1/corrections:
+    post:
+      tags: [workflow]
+      servers: [{ url: http://localhost:4001 }]
+      summary: Candidate asks for a name correction
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              certNo: NSM-2026-ELECTR-01ARZ3NDEKTSV4RRFFQ69G5FAV
+              correctedName: Corrected Name
+              reason: spelling on the register
+      responses:
+        "201":
+          description: Correction pending
+        "403":
+          description: Not a candidate
+
+  /api/v1/corrections/{id}/decide:
+    post:
+      tags: [workflow]
+      servers: [{ url: http://localhost:4001 }]
+      summary: State officer approves or rejects a correction
+      description: Approval publishes `certificate.correction_approved`. Issuance then marks the old certificate REPLACED and mints a new VALID certificate.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              decision: approve
+              reason: records match
+      responses:
+        "200":
+          description: Correction decided
+        "403":
+          description: Not a state officer
+        "409":
+          description: Already decided
+
+  /api/v1/events/stream:
+    get:
+      tags: [workflow]
+      servers: [{ url: http://localhost:4001 }]
+      summary: Server-sent events for the signed-in officer
+      security: [{ bearerAuth: [] }]
+      responses:
+        "200":
+          description: text/event-stream
+
+  /api/v1/certificates/{certNo}/download:
+    get:
+      tags: [issuance]
+      servers: [{ url: http://localhost:4002 }]
+      summary: Download a certificate PDF
+      description: |
+        Requires either `token` and `exp` (HMAC-SHA256 of `{certNo}:{exp}` with the download secret)
+        or `Authorization: Bearer` a candidate JWT whose candidate id matches the certificate.
+        Anyone else receives 403. The body is `application/pdf`.
+      parameters:
+        - $ref: "#/components/parameters/CertNo"
+        - name: token
+          in: query
+          schema: { type: string }
+        - name: exp
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: PDF bytes
+          content:
+            application/pdf:
+              schema:
+                type: string
+                format: binary
+        "403":
+          description: Missing, expired, or mismatched token, or another candidate's JWT
+        "404":
+          description: Unknown certificate number or PDF missing on disk
+
+  /internal/events:
+    get:
+      tags: [issuance]
+      servers: [{ url: http://localhost:4002 }]
+      summary: Page the certificate event ledger
+      description: Used by verification rebuild. Not for the public internet.
+      parameters:
+        - name: afterSeq
+          in: query
+          schema: { type: string, default: "0" }
+        - name: limit
+          in: query
+          schema: { type: integer, maximum: 500, default: 500 }
+      responses:
+        "200":
+          description: Ledger page
+          content:
+            application/json:
+              example:
+                events:
+                  - seq: "1"
+                    eventId: 77777777-7777-4777-8777-777777777777
+                    certificateNumber: NSM-2026-ELECTR-01ARZ3NDEKTSV4RRFFQ69G5FAV
+                    eventType: certificate.issued
+                    aggregateVersion: 1
+                    occurredAt: "2026-11-28T08:00:00.000Z"
+                    payload:
+                      certificateNumber: NSM-2026-ELECTR-01ARZ3NDEKTSV4RRFFQ69G5FAV
+                      candidateName: Ada
+                      courseName: Electrician Level 1
+
+  /internal/jobs/enqueue:
+    post:
+      tags: [issuance]
+      servers: [{ url: http://localhost:4002 }]
+      summary: Enqueue issuance jobs
+      description: |
+        A candidate with `qualifies: false` and no `overrideReason` is rejected with 409
+        and zero jobs are written. Workflow's `batch.approved` event is the normal caller.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              batchId: 44444444-4444-4444-8444-444444444444
+              candidates:
+                - candidateId: cand-1
+                  courseId: 33333333-3333-4333-8333-333333333333
+                  candidateName: Ada
+                  candidatePhone: "9876543210"
+                  courseName: Electrician Level 1
+                  qualifies: true
+      responses:
+        "200":
+          description: Jobs enqueued
+          content:
+            application/json:
+              example: { enqueued: 1 }
+        "409":
+          description: Non-qualifier without a state override reason
+
+  /internal/jobs/process:
+    post:
+      tags: [issuance]
+      servers: [{ url: http://localhost:4002 }]
+      summary: Print pending jobs
+      description: "`failAfter` throws after that many successful certificates so a resume test can continue the same batch."
+      requestBody:
+        content:
+          application/json:
+            example:
+              batchId: 44444444-4444-4444-8444-444444444444
+      responses:
+        "200":
+          description: Processed count
+          content:
+            application/json:
+              example: { processed: 75 }
+        "500":
+          description: Simulated crash
+          content:
+            application/json:
+              example:
+                error: SIMULATED_CRASH
+                completed: 35
+
+  /internal/jobs/{batchId}/stats:
+    get:
+      tags: [issuance]
+      servers: [{ url: http://localhost:4002 }]
+      summary: Count completed jobs for a batch
+      parameters:
+        - $ref: "#/components/parameters/BatchId"
+      responses:
+        "200":
+          description: Completed count
+          content:
+            application/json:
+              example:
+                batchId: 44444444-4444-4444-8444-444444444444
+                completed: 75
+
+  /api/v1/verify/{certNo}:
+    get:
+      tags: [verification]
+      servers: [{ url: http://localhost:4003 }]
+      summary: Public certificate check
+      description: |
+        No authentication. Does not call workflow or issuance.
+        Response has no phone and no marks. `ISSUED` or `VALID` means genuine.
+        `CANCELLED` and `REPLACED` are not genuine. `replacedByNumber` points at the new certificate.
+        Answers are cached in Redis under `cert:{certNo}` and the key is deleted when a newer lifecycle event is applied.
+      parameters:
+        - $ref: "#/components/parameters/CertNo"
+      responses:
+        "200":
+          description: Public certificate
+          content:
+            application/json:
+              example:
+                certificateNumber: NSM-2026-ELECTR-01ARZ3NDEKTSV4RRFFQ69G5FAV
+                status: ISSUED
+                candidateName: Ada
+                courseName: Electrician Level 1
+                issuedAt: "2026-11-28T08:00:00.000Z"
+                replacedByNumber: null
+        "404":
+          description: Unknown number
+
+  /api/v1/partner/verify/bulk:
+    post:
+      tags: [verification]
+      servers: [{ url: http://localhost:4003 }]
+      summary: Partner bulk verify
+      description: |
+        Header `X-API-Key`. At most 1000 numbers. Rate limit is per partner id in Redis
+        (`rl:partner:{id}`, 60-second window, limit from `partner_api_keys.rate_limit_per_min`).
+        HTTP 429 includes `Retry-After` and does not affect other keys.
+        Each successful lookup is stored so a later cancel or replace can webhook that partner.
+      security: [{ apiKeyAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              certificateNumbers:
+                - NSM-2026-ELECTR-01ARZ3NDEKTSV4RRFFQ69G5FAV
+      responses:
+        "200":
+          description: Matches and unknown numbers
+          content:
+            application/json:
+              example:
+                results:
+                  - certificateNumber: NSM-2026-ELECTR-01ARZ3NDEKTSV4RRFFQ69G5FAV
+                    status: ISSUED
+                    candidateName: Ada
+                    courseName: Electrician Level 1
+                    issuedAt: "2026-11-28T08:00:00.000Z"
+                    replacedByNumber: null
+                notFound: []
+        "403":
+          description: Missing or unknown API key
+        "429":
+          description: This partner only
+          headers:
+            Retry-After:
+              schema: { type: integer }
+          content:
+            application/json:
+              example:
+                error: RATE_LIMITED
+                message: Rate limit exceeded
+                retryAfter: 12
+
+  /internal/rebuild:
+    post:
+      tags: [verification]
+      servers: [{ url: http://localhost:4003 }]
+      summary: Rebuild the read model from the issuance ledger
+      description: Truncates `verified_certificates`, deletes `cert:*` keys in Redis, then replays `GET issuance /internal/events`.
+      responses:
+        "200":
+          description: Events replayed
+          content:
+            application/json:
+              example: { replayed: 120 }
+
+  /internal/deliveries/certificate-issued:
+    post:
+      tags: [notification]
+      servers: [{ url: http://localhost:4004 }]
+      summary: Deliver one certificate.issued envelope
+      description: |
+        The Rabbit consumer calls the same handler. WhatsApp is attempted first.
+        If it fails, SMS is sent once for a success. A repeated `eventId` is ignored.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EventEnvelope"
+      responses:
+        "200":
+          description: Accepted
+          content:
+            application/json:
+              example: { ok: true }
+
+  /internal/webhooks/partner-required:
+    post:
+      tags: [notification]
+      servers: [{ url: http://localhost:4004 }]
+      summary: Enqueue and attempt one partner webhook
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EventEnvelope"
+      responses:
+        "200":
+          description: Accepted
+          content:
+            application/json:
+              example:
+                ok: true
+                deliveryId: 88888888-8888-4888-8888-888888888888
+
+  /internal/webhooks/retry-once:
+    post:
+      tags: [notification]
+      servers: [{ url: http://localhost:4004 }]
+      summary: Deliver webhooks whose next_retry_at has passed
+      responses:
+        "200":
+          description: How many attempts were made
+          content:
+            application/json:
+              example: { ok: true, processed: 1 }
+
+  /whatsapp/send:
+    post:
+      tags: [mock]
+      servers: [{ url: http://localhost:4010 }]
+      summary: Mock WhatsApp
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              phone: "9876543210"
+              message: Your SkillPass certificate has been issued.
+      responses:
+        "200":
+          description: Accepted, unless chaos marks WhatsApp offline or failing
+
+  /sms/send:
+    post:
+      tags: [mock]
+      servers: [{ url: http://localhost:4010 }]
+      summary: Mock SMS
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              phone: "9876543210"
+              message: Your SkillPass certificate has been issued.
+      responses:
+        "200":
+          description: Accepted, unless chaos marks SMS offline or failing
+
+  /partner/{partnerId}/webhook:
+    post:
+      tags: [mock]
+      servers: [{ url: http://localhost:4010 }]
+      summary: Mock partner webhook receiver
+      description: Returns an error while chaos `partnerOffline[partnerId]` is true. Stores the raw body for HMAC checks.
+      parameters:
+        - name: partnerId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WebhookPayload"
+      responses:
+        "200":
+          description: Stored
+        "503":
+          description: Partner marked offline
+
+  /chaos/config:
+    post:
+      tags: [mock]
+      servers: [{ url: http://localhost:4010 }]
+      summary: Toggle provider failures
+      requestBody:
+        content:
+          application/json:
+            example:
+              whatsappOffline: true
+              smsOffline: false
+              partnerOffline:
+                partner-beta: true
+      responses:
+        "200":
+          description: Current chaos config
+
+  /chaos/logs:
+    get:
+      tags: [mock]
+      servers: [{ url: http://localhost:4010 }]
+      summary: Recent mock requests, including raw webhook bodies
+      responses:
+        "200":
+          description: Log list
+
+  /chaos/reset:
+    post:
+      tags: [mock]
+      servers: [{ url: http://localhost:4010 }]
+      summary: Clear chaos flags and logs
+      responses:
+        "200":
+          description: Reset
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    apiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+  parameters:
+    BatchId:
+      name: batchId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    CourseId:
+      name: courseId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    CertNo:
+      name: certNo
+      in: path
+      required: true
+      schema: { type: string }
+  schemas:
+    WebhookPayload:
+      type: object
+      required: [type, partnerId, sourceEventId, certificateNumber, occurredAt]
+      properties:
+        type:
+          type: string
+          enum: [certificate.cancelled, certificate.replaced]
+        partnerId:
+          type: string
+        sourceEventId:
+          type: string
+          format: uuid
+        certificateNumber:
+          type: string
+        occurredAt:
+          type: string
+          format: date-time
+      example:
+        type: certificate.cancelled
+        partnerId: 99999999-9999-4999-8999-999999999999
+        sourceEventId: 77777777-7777-4777-8777-777777777777
+        certificateNumber: NSM-2026-ELECTR-01ARZ3NDEKTSV4RRFFQ69G5FAV
+        occurredAt: "2026-11-28T08:05:00.000Z"
+    EventEnvelope:
+      type: object
+      required: [eventId, eventType, schemaVersion, occurredAt, correlationId, causationId, aggregateId, aggregateVersion, payload]
+      properties:
+        eventId: { type: string, format: uuid }
+        eventType: { type: string }
+        schemaVersion: { type: integer, example: 1 }
+        occurredAt: { type: string, format: date-time }
+        correlationId: { type: string, format: uuid }
+        causationId: { type: string, format: uuid, nullable: true }
+        aggregateId: { type: string }
+        aggregateVersion: { type: integer }
+        payload: { type: object }
+
+  x-webhook-signature: |
+    Notification sets two headers:
+
+    - `X-SkillPass-Timestamp`: unix seconds
+    - `X-SkillPass-Signature`: `t=<same unix seconds>,v1=<hex hmac sha256>`
+
+    The HMAC key is the shared webhook secret. The signed string is `{timestamp}.{rawBody}`
+    where rawBody is the exact bytes, not a re-serialized object.
+
+    ```js
+    import { createHmac, timingSafeEqual } from "node:crypto";
+
+    function verifySkillPassWebhook(rawBody, timestampHeader, signatureHeader, secret) {
+      const match = /^t=(\d+),v1=([0-9a-f]+)$/i.exec(signatureHeader ?? "");
+      if (!match || match[1] !== timestampHeader) return false;
+      const expected = createHmac("sha256", secret).update(`${timestampHeader}.${rawBody}`).digest("hex");
+      const a = Buffer.from(expected, "utf8");
+      const b = Buffer.from(match[2], "utf8");
+      return a.length === b.length && timingSafeEqual(a, b);
+    }
+    ```
+
+    Reject timestamps more than 300 seconds from now.
+
+  x-event-catalogue:
+    - name: batch.submitted
+      payload: { batchId: uuid, submittedBy: string, districtId: string, itemCount: int }
+    - name: batch.decision_recorded
+      payload: { batchId: uuid, decision: approve|reject|escalate, decidedBy: string, note?: string }
+    - name: batch.escalated
+      payload: { batchId: uuid, fromLevel: string, toLevel: string, reason: string }
+    - name: batch.approved
+      payload: { batchId: uuid, approvedBy: string, candidates?: array of qualifying candidates with name, phone, course, and overrideReason when present }
+    - name: certificate.issued
+      payload: { certificateId: uuid, batchId: uuid, holderId: string, issuedAt: datetime, certificateNumber?: string, candidateName?: string, courseName?: string, phone?: string }
+    - name: certificate.cancel_requested
+      payload: { certificateId: uuid, requestedBy: string, reason: string, certificateNumber?: string }
+    - name: certificate.cancelled
+      payload: { certificateId: uuid, cancelledBy: string, reason: string, certificateNumber?: string, candidateName?: string, courseName?: string }
+    - name: certificate.correction_approved
+      payload: { certificateId: uuid, correctionId: uuid, approvedBy: string, certificateNumber?: string, newCandidateName?: string }
+    - name: certificate.replaced
+      payload: { oldCertificateId: uuid, newCertificateId: uuid, replacedBy: string, certificateNumber?: string, replacedByNumber?: string, candidateName?: string, courseName?: string }
+    - name: partner.webhook_required
+      payload: { partnerId: string, targetUrl: url, sourceEventId: uuid, certificateNumber?: string, changeType?: certificate.cancelled|certificate.replaced }
+    - name: delivery.status_updated
+      payload: { deliveryId: uuid, certificateId: uuid, status: queued|sent|delivered|failed, channel: sms|email|webhook|postal }

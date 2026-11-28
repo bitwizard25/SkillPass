@@ -1,0 +1,18 @@
+---
+description: SkillPass architeture,DDD boundaries and clean code standards
+alwaysApply: true
+---
+
+# SkillPass Engineering Rules
+
+-Stack: pnpm monorepo , Node 22+ , TypeScript (strict,ESM/NodeNext),Express,Drizzle ORM +PostgreSQL 16 , Redis 7, RabbitMQ 3, Vitest, React+Vite+Tailwind.
+-Architecture : Fusion of Event-Driven Microservices, Strategic DDD (4 Bounded Contexts) , Pragmatic Clean Code.
+- Service layout: `src/modules/<feature>/{schema.ts, repository.ts, service.ts, route.ts}` + `src/common/`.
+- Clean Code rules:
+  - Thin routes, rich services: `route.ts` only parses/validates (Zod) and returns HTTP status; all domain logic lives in `service.ts`; all Drizzle SQL lives in `repository.ts`.
+  - Explicit domain errors: throw typed errors (`DomainError`, `ConflictError`, `ForbiddenError`, `ValidationError`) mapped in one central Express error middleware—no scattered `try/catch` returning raw 500s.
+  - Small single-purpose functions (<40 lines), clear domain names (`approveBatchAtDistrict`, not `handleUpdate`), zero `any` types, zero magic numbers (`DISTRICT_QUORUM = 2`, `LARGE_BATCH_THRESHOLD = 50`).
+- DB isolation: 4 separate DBs (`workflow_db`, `issuance_db`, `verification_db`, `notification_db`). Zero cross-DB queries or joins.
+- Events: All publishes go through Postgres `outbox_events` in the same DB transaction. All consumers deduplicate via `processed_events(event_id PK)` inside the handler transaction.
+- Observability: Propagate `x-correlation-id` across HTTP, outbox, RabbitMQ headers, and Pino JSON logs.
+- Scope discipline: Edit ONLY files listed in `SCOPE`. No unrequested refactors, no extra deps, no verbose comments, no placeholder TODOs. Run `GATE` before finishing.

@@ -1,0 +1,16 @@
+**/node_modules
+**/dist
+**/coverage
+**/.vite
+**/*.log
+**/.env
+**/.env.local
+**/.git
+**/.cursor
+**/agent-transcripts
+**/*.tsbuildinfo
+**/storage
+tests
+README.md
+.dockerignore
+.gitignore

@@ -1,0 +1,213 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: skillpass-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-skillpass}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-skillpass}
+      POSTGRES_DB: ${POSTGRES_DB:-postgres}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./infra/postgres/init-dbs.sql:/docker-entrypoint-initdb.d/01-init-dbs.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-skillpass} -d postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - skillpass
+
+  redis:
+    image: redis:7-alpine
+    container_name: skillpass-redis
+    restart: unless-stopped
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - skillpass
+
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    container_name: skillpass-rabbitmq
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-skillpass}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-skillpass}
+    ports:
+      - "${RABBITMQ_PORT:-5672}:5672"
+      - "${RABBITMQ_MANAGEMENT_PORT:-15672}:15672"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+    networks:
+      - skillpass
+
+  mock-providers:
+    build:
+      context: .
+      dockerfile: services/mock-providers/Dockerfile
+    container_name: skillpass-mock-providers
+    restart: unless-stopped
+    environment:
+      MOCK_PROVIDERS_PORT: 4010
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    ports:
+      - "4010:4010"
+    networks:
+      - skillpass
+
+  workflow-service:
+    build:
+      context: .
+      dockerfile: services/workflow/Dockerfile
+    container_name: skillpass-workflow
+    restart: unless-stopped
+    environment:
+      WORKFLOW_PORT: 4001
+      WORKFLOW_DATABASE_URL: postgresql://skillpass:skillpass@postgres:5432/workflow_db
+      RABBITMQ_URL: amqp://skillpass:skillpass@rabbitmq:5672
+      JWT_SECRET: ${JWT_SECRET:-skillpass-dev-jwt-secret}
+      SLA_CHECK_INTERVAL_MS: ${SLA_CHECK_INTERVAL_MS:-5000}
+      STAGE_SLA_SECONDS: ${STAGE_SLA_SECONDS:-3600}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    ports:
+      - "4001:4001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - skillpass
+
+  issuance-service:
+    build:
+      context: .
+      dockerfile: services/issuance/Dockerfile
+    container_name: skillpass-issuance
+    restart: unless-stopped
+    environment:
+      ISSUANCE_PORT: 4002
+      ISSUANCE_DATABASE_URL: postgresql://skillpass:skillpass@postgres:5432/issuance_db
+      RABBITMQ_URL: amqp://skillpass:skillpass@rabbitmq:5672
+      CERT_STORAGE_DIR: /storage/certs
+      VERIFY_BASE_URL: ${VERIFY_BASE_URL:-http://localhost:4003}
+      DOWNLOAD_HMAC_SECRET: ${DOWNLOAD_HMAC_SECRET:-skillpass-dev-download-hmac}
+      JWT_SECRET: ${JWT_SECRET:-skillpass-dev-jwt-secret}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    ports:
+      - "4002:4002"
+    volumes:
+      - cert_storage:/storage/certs
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - skillpass
+
+  verification-service:
+    build:
+      context: .
+      dockerfile: services/verification/Dockerfile
+    container_name: skillpass-verification
+    restart: unless-stopped
+    environment:
+      VERIFICATION_PORT: 4003
+      VERIFICATION_DATABASE_URL: postgresql://skillpass:skillpass@postgres:5432/verification_db
+      REDIS_URL: redis://redis:6379
+      RABBITMQ_URL: amqp://skillpass:skillpass@rabbitmq:5672
+      ISSUANCE_INTERNAL_URL: http://issuance-service:4002
+      PARTNER_ALPHA_WEBHOOK: http://mock-providers:4010/partner/partner-alpha/webhook
+      PARTNER_BETA_WEBHOOK: http://mock-providers:4010/partner/partner-beta/webhook
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    ports:
+      - "4003:4003"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      mock-providers:
+        condition: service_started
+      issuance-service:
+        condition: service_started
+    networks:
+      - skillpass
+
+  notification-service:
+    build:
+      context: .
+      dockerfile: services/notification/Dockerfile
+    container_name: skillpass-notification
+    restart: unless-stopped
+    environment:
+      NOTIFICATION_PORT: 4004
+      NOTIFICATION_DATABASE_URL: postgresql://skillpass:skillpass@postgres:5432/notification_db
+      RABBITMQ_URL: amqp://skillpass:skillpass@rabbitmq:5672
+      MOCK_PROVIDERS_URL: http://mock-providers:4010
+      WHATSAPP_URL: http://mock-providers:4010/whatsapp/send
+      SMS_URL: http://mock-providers:4010/sms/send
+      WEBHOOK_HMAC_SECRET: ${WEBHOOK_HMAC_SECRET:-skillpass-webhook-dev-secret}
+      WEBHOOK_RETRY_BASE_MS: ${WEBHOOK_RETRY_BASE_MS:-500}
+      DELIVERY_RETRY_BASE_MS: ${DELIVERY_RETRY_BASE_MS:-50}
+      WEBHOOK_RETRY_POLL_MS: ${WEBHOOK_RETRY_POLL_MS:-200}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    ports:
+      - "4004:4004"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      mock-providers:
+        condition: service_started
+    networks:
+      - skillpass
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+      args:
+        VITE_WORKFLOW_URL: http://localhost:4001
+        VITE_ISSUANCE_URL: http://localhost:4002
+        VITE_VERIFICATION_URL: http://localhost:4003
+    container_name: skillpass-web
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    depends_on:
+      workflow-service:
+        condition: service_started
+      verification-service:
+        condition: service_started
+    networks:
+      - skillpass
+
+volumes:
+  postgres_data:
+  redis_data:
+  rabbitmq_data:
+  cert_storage:
+
+networks:
+  skillpass:
+    driver: bridge

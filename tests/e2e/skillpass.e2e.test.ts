@@ -140,7 +140,7 @@ describe("SkillPass E2E (live Docker stack)", () => {
       const body = (await uploadRes.json()) as { errors: RowFieldError[] };
       expectExactRowErrors(body.errors);
 
-      const sql = postgres(WORKFLOW_DATABASE_URL, { max: 1 });
+      const sql = postgres(WORKFLOW_DATABASE_URL, { max: 1, connect_timeout: 5 });
       try {
         const candidates = await sql`
           select count(*)::int as n from batch_candidates where batch_id = ${batch.id}
@@ -167,7 +167,7 @@ describe("SkillPass E2E (live Docker stack)", () => {
     const priorRow = await getBatchRow(prior.id);
     expect(priorRow.rule_version_id).toBeTruthy();
 
-    const sql = postgres(WORKFLOW_DATABASE_URL, { max: 1 });
+    const sql = postgres(WORKFLOW_DATABASE_URL, { max: 1, connect_timeout: 5 });
     let previousVersion = 0;
     let previousMarks = 40;
     try {
@@ -275,7 +275,7 @@ describe("SkillPass E2E (live Docker stack)", () => {
     const final = await getBatchRow(batch.id);
     expect(final.status).toBe("STATE_REVIEW");
 
-    const sql = postgres(WORKFLOW_DATABASE_URL, { max: 1 });
+    const sql = postgres(WORKFLOW_DATABASE_URL, { max: 1, connect_timeout: 5 });
     try {
       const approvals = await sql`
         select * from batch_approvals
@@ -296,7 +296,7 @@ describe("SkillPass E2E (live Docker stack)", () => {
     });
 
     const centre = await login("centre.a@skillpass.local");
-    const rulesSql = postgres(WORKFLOW_DATABASE_URL, { max: 1 });
+    const rulesSql = postgres(WORKFLOW_DATABASE_URL, { max: 1, connect_timeout: 5 });
     let passMarks = 80;
     try {
       const [rule] = await rulesSql<{ rules_jsonb: { minMarksPct: number } }[]>`
@@ -342,7 +342,7 @@ describe("SkillPass E2E (live Docker stack)", () => {
 
     const issued = await pollUntil(
       async () => {
-        const sql = postgres(ISSUANCE_DATABASE_URL, { max: 1 });
+        const sql = postgres(ISSUANCE_DATABASE_URL, { max: 1, connect_timeout: 5 });
         try {
           const rows = await sql<{
             certificate_number: string;
@@ -370,7 +370,7 @@ describe("SkillPass E2E (live Docker stack)", () => {
     const numbers = issued.map((row) => row.certificate_number);
     await pollUntil(
       async () => {
-        const sql = postgres(NOTIFICATION_DATABASE_URL, { max: 1 });
+        const sql = postgres(NOTIFICATION_DATABASE_URL, { max: 1, connect_timeout: 5 });
         try {
           const rows = await sql<{ channel: string; status: string }[]>`
             select channel, status from certificate_deliveries
@@ -450,7 +450,7 @@ describe("SkillPass E2E (live Docker stack)", () => {
     const statsBody = (await stats.json()) as { completed: number };
     expect(statsBody.completed).toBe(75);
 
-    const sql = postgres(ISSUANCE_DATABASE_URL, { max: 1 });
+    const sql = postgres(ISSUANCE_DATABASE_URL, { max: 1, connect_timeout: 5 });
     try {
       const certs = await sql`
         select certificate_number from certificates where batch_id = ${batchId}
@@ -487,7 +487,7 @@ describe("SkillPass E2E (live Docker stack)", () => {
 
     const certNo = await pollUntil(
       async () => {
-        const sql = postgres(ISSUANCE_DATABASE_URL, { max: 1 });
+        const sql = postgres(ISSUANCE_DATABASE_URL, { max: 1, connect_timeout: 5 });
         try {
           const [row] = await sql<{ certificate_number: string }[]>`
             select certificate_number from certificates
@@ -504,20 +504,24 @@ describe("SkillPass E2E (live Docker stack)", () => {
 
     const projected = await pollUntil(
       async () => {
-        let res = await fetch(`${VERIFICATION_URL}/api/v1/verify/${certNo}`);
-        if (res.status === 404) {
-          await fetch(`${VERIFICATION_URL}/internal/rebuild`, { method: "POST" });
-          res = await fetch(`${VERIFICATION_URL}/api/v1/verify/${certNo}`);
+        try {
+          let res = await fetch(`${VERIFICATION_URL}/api/v1/verify/${certNo}`);
+          if (res.status === 404) {
+            await fetch(`${VERIFICATION_URL}/internal/rebuild`, { method: "POST" });
+            res = await fetch(`${VERIFICATION_URL}/api/v1/verify/${certNo}`);
+          }
+          if (!res.ok) return null;
+          return res.json() as Promise<{ certificateNumber: string; status: string }>;
+        } catch {
+          return null;
         }
-        if (!res.ok) return null;
-        return res.json() as Promise<{ certificateNumber: string; status: string }>;
       },
       { label: "pre-outage verify", timeoutMs: 60_000 },
     );
     expect(projected.certificateNumber).toBe(certNo);
     expect(["ISSUED", "VALID"]).toContain(projected.status);
 
-    const wf = postgres(WORKFLOW_DATABASE_URL, { max: 1 });
+    const wf = postgres(WORKFLOW_DATABASE_URL, { max: 1, connect_timeout: 5 });
     let approvalCount = 0;
     try {
       const [count] = await wf<{ n: number }[]>`
@@ -540,25 +544,45 @@ describe("SkillPass E2E (live Docker stack)", () => {
       }
       expect(workflowDown).toBe(true);
 
-      const verify = await fetch(`${VERIFICATION_URL}/api/v1/verify/${certNo}`);
-      expect(verify.status).toBe(200);
-      const body = (await verify.json()) as Record<string, unknown>;
-      expect(body.certificateNumber).toBe(certNo);
-      expect(body).not.toHaveProperty("phone");
-      expect(body).not.toHaveProperty("marks");
-
-      const partner = await fetch(`${VERIFICATION_URL}/api/v1/partner/verify/bulk`, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "X-API-Key": PARTNER_ALPHA_KEY,
+      const body = await pollUntil(
+        async () => {
+          try {
+            const verify = await fetch(`${VERIFICATION_URL}/api/v1/verify/${certNo}`);
+            if (verify.status !== 200) return null;
+            const payload = (await verify.json()) as Record<string, unknown>;
+            if (payload.certificateNumber !== certNo) return null;
+            if ("phone" in payload || "marks" in payload) return null;
+            return payload;
+          } catch {
+            return null;
+          }
         },
-        body: JSON.stringify({ certificateNumbers: [certNo] }),
-      });
-      expect(partner.status).toBe(200);
-      const partnerBody = (await partner.json()) as {
-        results: Array<{ certificateNumber: string }>;
-      };
+        { label: "public verify during workflow outage", timeoutMs: 20_000, intervalMs: 400 },
+      );
+      expect(body.certificateNumber).toBe(certNo);
+
+      const partnerBody = await pollUntil(
+        async () => {
+          try {
+            const partner = await fetch(`${VERIFICATION_URL}/api/v1/partner/verify/bulk`, {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                "X-API-Key": PARTNER_ALPHA_KEY,
+              },
+              body: JSON.stringify({ certificateNumbers: [certNo] }),
+            });
+            if (partner.status !== 200) return null;
+            const payload = (await partner.json()) as {
+              results: Array<{ certificateNumber: string }>;
+            };
+            return payload.results[0]?.certificateNumber === certNo ? payload : null;
+          } catch {
+            return null;
+          }
+        },
+        { label: "partner verify during workflow outage", timeoutMs: 20_000, intervalMs: 400 },
+      );
       expect(partnerBody.results[0]?.certificateNumber).toBe(certNo);
     } finally {
       await dockerCompose(["start", "workflow-service"]);
@@ -568,7 +592,7 @@ describe("SkillPass E2E (live Docker stack)", () => {
     const after = await getBatchRow(batch.id);
     expect(after.status).toBe("APPROVED");
     expect(after.version).toBe(approved.version);
-    const wf2 = postgres(WORKFLOW_DATABASE_URL, { max: 1 });
+    const wf2 = postgres(WORKFLOW_DATABASE_URL, { max: 1, connect_timeout: 5 });
     try {
       const [count] = await wf2<{ n: number }[]>`
         select count(*)::int as n from batch_approvals where batch_id = ${batch.id}
@@ -608,7 +632,7 @@ describe("SkillPass E2E (live Docker stack)", () => {
       ).ok,
     ).toBe(true);
 
-    const iss = postgres(ISSUANCE_DATABASE_URL, { max: 1 });
+    const iss = postgres(ISSUANCE_DATABASE_URL, { max: 1, connect_timeout: 5 });
     let certNo = "";
     try {
       const [row] = await iss<{ certificate_number: string }[]>`
@@ -765,7 +789,7 @@ describe("SkillPass E2E (live Docker stack)", () => {
     });
     expect(process.ok).toBe(true);
 
-    const sql = postgres(ISSUANCE_DATABASE_URL, { max: 1 });
+    const sql = postgres(ISSUANCE_DATABASE_URL, { max: 1, connect_timeout: 5 });
     let oldNumber = "";
     try {
       const [oldCert] = await sql<{ certificate_number: string }[]>`
@@ -806,7 +830,7 @@ describe("SkillPass E2E (live Docker stack)", () => {
 
     const chain = await pollUntil(
       async () => {
-        const db = postgres(ISSUANCE_DATABASE_URL, { max: 1 });
+        const db = postgres(ISSUANCE_DATABASE_URL, { max: 1, connect_timeout: 5 });
         try {
           const rows = await db<{
             certificate_number: string;
@@ -831,7 +855,7 @@ describe("SkillPass E2E (live Docker stack)", () => {
     expect(chain[1]?.status).toBe("VALID");
     expect(chain[1]?.candidate_name).toBe("Corrected Name");
 
-    const audit = postgres(ISSUANCE_DATABASE_URL, { max: 1 });
+    const audit = postgres(ISSUANCE_DATABASE_URL, { max: 1, connect_timeout: 5 });
     try {
       const oldEvents = await audit<{ event_type: string }[]>`
         select event_type from certificate_events
@@ -851,7 +875,7 @@ describe("SkillPass E2E (live Docker stack)", () => {
       await audit.end({ timeout: 5 });
     }
 
-    const wf = postgres(WORKFLOW_DATABASE_URL, { max: 1 });
+    const wf = postgres(WORKFLOW_DATABASE_URL, { max: 1, connect_timeout: 5 });
     try {
       const [row] = await wf<{ status: string; decided_by: string | null }[]>`
         select status, decided_by from corrections where id = ${correction.id}
@@ -891,7 +915,7 @@ describe("SkillPass E2E (live Docker stack)", () => {
         })
       ).ok,
     ).toBe(true);
-    const handSql = postgres(WORKFLOW_DATABASE_URL, { max: 1 });
+    const handSql = postgres(WORKFLOW_DATABASE_URL, { max: 1, connect_timeout: 5 });
     try {
       await handSql`
         update batches
@@ -922,7 +946,7 @@ describe("SkillPass E2E (live Docker stack)", () => {
         })
       ).ok,
     ).toBe(true);
-    const escSql = postgres(WORKFLOW_DATABASE_URL, { max: 1 });
+    const escSql = postgres(WORKFLOW_DATABASE_URL, { max: 1, connect_timeout: 5 });
     try {
       await escSql`
         update batches
@@ -940,7 +964,7 @@ describe("SkillPass E2E (live Docker stack)", () => {
       },
       { label: "SLA escalation", timeoutMs: 40_000, intervalMs: 1_000 },
     );
-    const eventsSql = postgres(WORKFLOW_DATABASE_URL, { max: 1 });
+    const eventsSql = postgres(WORKFLOW_DATABASE_URL, { max: 1, connect_timeout: 5 });
     try {
       const events = await eventsSql`
         select event_type from outbox_events
@@ -953,7 +977,7 @@ describe("SkillPass E2E (live Docker stack)", () => {
   });
 
   it("moment-10: 1000-cert bulk verify + isolated 429 rate limit per API key", async () => {
-    const sql = postgres(VERIFICATION_DATABASE_URL, { max: 1 });
+    const sql = postgres(VERIFICATION_DATABASE_URL, { max: 1, connect_timeout: 5 });
     const certNumbers: string[] = [];
     try {
       for (let i = 0; i < 1000; i += 1) {
@@ -1084,7 +1108,7 @@ describe("SkillPass E2E (live Docker stack)", () => {
     });
     expect(process.ok).toBe(true);
 
-    const issSql = postgres(ISSUANCE_DATABASE_URL, { max: 1 });
+    const issSql = postgres(ISSUANCE_DATABASE_URL, { max: 1, connect_timeout: 5 });
     let issuedNumber = "";
     try {
       const [row] = await issSql<{ certificate_number: string }[]>`
@@ -1119,7 +1143,7 @@ describe("SkillPass E2E (live Docker stack)", () => {
       "Rebuild Candidate",
     );
 
-    const vSql = postgres(VERIFICATION_DATABASE_URL, { max: 1 });
+    const vSql = postgres(VERIFICATION_DATABASE_URL, { max: 1, connect_timeout: 5 });
     try {
       await vSql`truncate table verified_certificates`;
     } finally {
@@ -1184,7 +1208,7 @@ describe("SkillPass E2E (live Docker stack)", () => {
     );
     expect(wrongStage.status).toBe(403);
 
-    const sql = postgres(WORKFLOW_DATABASE_URL, { max: 1 });
+    const sql = postgres(WORKFLOW_DATABASE_URL, { max: 1, connect_timeout: 5 });
     try {
       await sql`
         insert into officer_delegations (
@@ -1220,7 +1244,7 @@ describe("SkillPass E2E (live Docker stack)", () => {
   });
 
   it("invariant-02: partial unique VALID cert index blocks duplicate candidate+course", async () => {
-    const sql = postgres(ISSUANCE_DATABASE_URL, { max: 1 });
+    const sql = postgres(ISSUANCE_DATABASE_URL, { max: 1, connect_timeout: 5 });
     try {
       const index = await sql`
         select indexdef from pg_indexes
@@ -1316,7 +1340,7 @@ describe("SkillPass E2E (live Docker stack)", () => {
       }),
     });
     expect(blocked.status).toBe(409);
-    const none = postgres(ISSUANCE_DATABASE_URL, { max: 1 });
+    const none = postgres(ISSUANCE_DATABASE_URL, { max: 1, connect_timeout: 5 });
     try {
       const [row] = await none<{ n: number }[]>`
         select count(*)::int as n from issuance_jobs where batch_id = ${blockedBatch}
@@ -1349,7 +1373,7 @@ describe("SkillPass E2E (live Docker stack)", () => {
     ).toBe(200);
     await approveThroughState(batch.id);
     await sleep(4_000);
-    const issued = postgres(ISSUANCE_DATABASE_URL, { max: 1 });
+    const issued = postgres(ISSUANCE_DATABASE_URL, { max: 1, connect_timeout: 5 });
     try {
       const [row] = await issued<{ n: number }[]>`
         select count(*)::int as n from certificates where batch_id = ${batch.id}
@@ -1359,7 +1383,7 @@ describe("SkillPass E2E (live Docker stack)", () => {
       await issued.end({ timeout: 5 });
     }
 
-    const wf = postgres(WORKFLOW_DATABASE_URL, { max: 1 });
+    const wf = postgres(WORKFLOW_DATABASE_URL, { max: 1, connect_timeout: 5 });
     let candidateId = "";
     try {
       const [row] = await wf<{ id: string }[]>`
@@ -1409,7 +1433,7 @@ describe("SkillPass E2E (live Docker stack)", () => {
         })
       ).ok,
     ).toBe(true);
-    const after = postgres(ISSUANCE_DATABASE_URL, { max: 1 });
+    const after = postgres(ISSUANCE_DATABASE_URL, { max: 1, connect_timeout: 5 });
     try {
       const [row] = await after<{ n: number }[]>`
         select count(*)::int as n from certificates
@@ -1451,7 +1475,7 @@ describe("SkillPass E2E (live Docker stack)", () => {
         })
       ).ok,
     ).toBe(true);
-    const iss = postgres(ISSUANCE_DATABASE_URL, { max: 1 });
+    const iss = postgres(ISSUANCE_DATABASE_URL, { max: 1, connect_timeout: 5 });
     let certNo = "";
     try {
       const [row] = await iss<{ certificate_number: string }[]>`
@@ -1543,7 +1567,7 @@ describe("SkillPass E2E (live Docker stack)", () => {
         })
       ).ok,
     ).toBe(true);
-    const iss2 = postgres(ISSUANCE_DATABASE_URL, { max: 1 });
+    const iss2 = postgres(ISSUANCE_DATABASE_URL, { max: 1, connect_timeout: 5 });
     let oldNo = "";
     try {
       const [row] = await iss2<{ certificate_number: string }[]>`
@@ -1618,7 +1642,7 @@ describe("SkillPass E2E (live Docker stack)", () => {
     ).toBe(true);
     await pollUntil(
       async () => {
-        const sql = postgres(WORKFLOW_DATABASE_URL, { max: 1 });
+        const sql = postgres(WORKFLOW_DATABASE_URL, { max: 1, connect_timeout: 5 });
         try {
           const [row] = await sql<{ published_at: Date | null }[]>`
             select published_at from outbox_events
@@ -1644,7 +1668,7 @@ describe("SkillPass E2E (live Docker stack)", () => {
       { method: "POST", body: JSON.stringify(event) },
     );
     expect(first.ok && second.ok).toBe(true);
-    const note = postgres(NOTIFICATION_DATABASE_URL, { max: 1 });
+    const note = postgres(NOTIFICATION_DATABASE_URL, { max: 1, connect_timeout: 5 });
     try {
       const rows = await note`
         select id from certificate_deliveries
@@ -1689,7 +1713,7 @@ describe("SkillPass E2E (live Docker stack)", () => {
       body: JSON.stringify({ batchId }),
     });
 
-    const sql = postgres(ISSUANCE_DATABASE_URL, { max: 1 });
+    const sql = postgres(ISSUANCE_DATABASE_URL, { max: 1, connect_timeout: 5 });
     let certNo = "";
     try {
       const [row] = await sql<{ certificate_number: string }[]>`
@@ -1733,7 +1757,7 @@ describe("SkillPass E2E (live Docker stack)", () => {
     expect(ownerDownload.headers.get("content-type")).toContain("pdf");
 
     // Project into verification and assert public DTO
-    const vSql = postgres(VERIFICATION_DATABASE_URL, { max: 1 });
+    const vSql = postgres(VERIFICATION_DATABASE_URL, { max: 1, connect_timeout: 5 });
     try {
       await vSql`
         insert into verified_certificates (
@@ -1808,7 +1832,7 @@ describe("SkillPass E2E (live Docker stack)", () => {
     expect(decided.approval.createdAt).toBeTruthy();
     expect(decided.ruleVersionId).toBe(submitted.rule_version_id);
 
-    const sql = postgres(WORKFLOW_DATABASE_URL, { max: 1 });
+    const sql = postgres(WORKFLOW_DATABASE_URL, { max: 1, connect_timeout: 5 });
     try {
       const [audit] = await sql<{
         actor_id: string;

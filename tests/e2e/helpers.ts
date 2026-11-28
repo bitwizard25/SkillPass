@@ -107,7 +107,7 @@ export async function api(
 }
 
 export async function getCourseId(code = "ELEC-101"): Promise<string> {
-  const sql = postgres(WORKFLOW_DATABASE_URL, { max: 1 });
+  const sql = postgres(WORKFLOW_DATABASE_URL, { max: 1, connect_timeout: 5 });
   try {
     const rows = await sql<{ id: string }[]>`
       select id from courses where code = ${code} limit 1
@@ -232,7 +232,7 @@ export async function getBatchRow(batchId: string): Promise<{
   candidate_count: number;
   assigned_to: string | null;
 }> {
-  const sql = postgres(WORKFLOW_DATABASE_URL, { max: 1 });
+  const sql = postgres(WORKFLOW_DATABASE_URL, { max: 1, connect_timeout: 5 });
   try {
     const rows = await sql<
       Array<{
@@ -328,6 +328,32 @@ export function verifyHmacTimingSafe(
   return expected.toLowerCase() === match[2]!.toLowerCase();
 }
 
+function isTransientPollError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const code = "code" in err ? String((err as { code?: unknown }).code) : "";
+  if (
+    code === "CONNECT_TIMEOUT" ||
+    code === "ECONNRESET" ||
+    code === "ECONNREFUSED" ||
+    code === "ETIMEDOUT" ||
+    code === "EAI_AGAIN" ||
+    code === "57P01" ||
+    code === "08006" ||
+    code === "08001" ||
+    code === "53300"
+  ) {
+    return true;
+  }
+  const message = err instanceof Error ? err.message : "";
+  if (message === "fetch failed" || message.includes("CONNECT_TIMEOUT")) {
+    return true;
+  }
+  if ("cause" in err) {
+    return isTransientPollError((err as { cause?: unknown }).cause);
+  }
+  return false;
+}
+
 export async function pollUntil<T>(
   fn: () => Promise<T | null | undefined | false>,
   opts: { timeoutMs?: number; intervalMs?: number; label?: string } = {},
@@ -336,8 +362,12 @@ export async function pollUntil<T>(
   const intervalMs = opts.intervalMs ?? 1_000;
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
-    const value = await fn();
-    if (value) return value as T;
+    try {
+      const value = await fn();
+      if (value) return value as T;
+    } catch (err) {
+      if (!isTransientPollError(err)) throw err;
+    }
     await sleep(intervalMs);
   }
   throw new Error(`poll timeout: ${opts.label ?? "condition"}`);

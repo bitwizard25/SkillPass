@@ -19,7 +19,7 @@ ENV VITE_WORKFLOW_URL=$VITE_WORKFLOW_URL \
 COPY apps/web apps/web
 RUN pnpm --filter @skillpass/web build
 
-FROM nginx:1.27-alpine AS runtime
+FROM nginx:1.31-alpine AS runtime
 COPY apps/web/nginx.conf /etc/nginx/conf.d/default.conf
 COPY --from=build /app/apps/web/dist /usr/share/nginx/html
 EXPOSE 3000
